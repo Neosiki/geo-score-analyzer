@@ -5,6 +5,7 @@
  * POST /api/analyze       단일 URL 또는 HTML 분석
  * POST /api/batch         복수 URL 배치 분석 (최대 20개)
  * POST /api/compare       두 URL 나란히 비교
+ * /api/monitor·/api/metrics·/api/observations  AI 답변 수집·4대 지표 (v3.2)
  * /api/exp·/api/citations·/api/llmo·/api/crawlers  측정 루프 (v3 고도화 C)
  * POST /api/site          사이트 점검 (robots AI 크롤러·사이트맵·llms.txt·404·SSR·엔티티·네이버/빙)
  * POST /api/ai/analyze    Claude 정성 분석 (인용가능성)
@@ -23,7 +24,9 @@ const { scoreHTML, CRITERIA, ENGINE_VERSION } = require('./lib/scorer');
 const { buildPDF, buildExcel } = require('./lib/reports');
 const { aiAnalyze, aiRewrite, aiAvailable, DEFAULT_MODEL } = require('./lib/ai');
 const db = require('./lib/db');
-const { checkKeyword, sovAvailable, MOCK: SOV_MOCK } = require('./lib/sov');
+const { ENGINES, availableEngines, MOCK: SOV_MOCK } = require('./lib/engines');
+const { runMonitor, monitorStatus } = require('./lib/monitor');
+const MX = require('./lib/metrics');
 const { auditSite } = require('./lib/site');
 const M = require('./lib/measure');
 
@@ -347,8 +350,8 @@ if (RECRAWL_HOUR !== 'off') {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 실측 SoV (Phase 4, lib/sov.js)
-// 키: 헤더 x-perplexity-key 또는 PERPLEXITY_API_KEY (체험: GEO_SOV_MOCK=1)
+// 실측 SoV — 수집 lib/monitor.js · 엔진 lib/engines.js · 지표 lib/metrics.js
+// 키: 헤더 x-openai-key·x-perplexity-key 또는 환경변수 OPENAI_API_KEY·PERPLEXITY_API_KEY (체험: GEO_SOV_MOCK=1)
 // ─────────────────────────────────────────────────────────────
 app.get('/api/sov/config', (_, res) => {
   try { res.json(db.getConfig()); }
@@ -357,28 +360,42 @@ app.get('/api/sov/config', (_, res) => {
 
 app.put('/api/sov/config', (req, res) => {
   try {
-    const { myDomains, competitorDomains, sovEngine } = req.body || {};
+    const { myDomains, competitorDomains, brands } = req.body || {};
     const patch = {};
     const norm = (a) => (Array.isArray(a) ? a : String(a || '').split(/[\n,]+/))
       .map(x => String(x).trim().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/.*$/, ''))
       .filter(Boolean);
     if (myDomains !== undefined) patch.myDomains = norm(myDomains);
     if (competitorDomains !== undefined) patch.competitorDomains = norm(competitorDomains);
-    if (sovEngine) patch.sovEngine = String(sovEngine);
+    if (brands !== undefined) {
+      // { own: "이름, 별칭, 도메인", rivals: "한 줄에 한 매체" }
+      const lines = (t) => (Array.isArray(t) ? t : String(t || '').split('\n'));
+      const own = lines(brands.own).map(l => MX.parseBrandLine(l, true)).filter(Boolean);
+      const rivals = lines(brands.rivals).map(l => MX.parseBrandLine(l, false)).filter(Boolean);
+      if (!own.length) return res.status(400).json({ error: '자사 매체를 "이름, 별칭, 도메인" 형식으로 입력하세요.' });
+      patch.brands = [...own, ...rivals];
+      patch.myDomains = own.flatMap(b => b.domains);
+      patch.competitorDomains = rivals.flatMap(b => b.domains);
+    } else if (myDomains !== undefined || competitorDomains !== undefined) {
+      patch.brands = [];   // 도메인만 보내는 이전 방식이면 브랜드 설정을 비워 두 설정이 어긋나지 않게 한다
+    }
     res.json(db.setConfig(patch));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.get('/api/sov/keywords', (_, res) => {
-  try { res.json(db.listKeywords()); }
+  try { res.json(db.listKeywords().map(k => ({ ...k, intent: MX.INTENTS[MX.classifyIntent(k.keyword)] }))); }
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.post('/api/sov/keywords', (req, res) => {
   try {
     const { keyword } = req.body || {};
-    if (!keyword || !String(keyword).trim()) return res.status(400).json({ error: 'keyword가 필요합니다.' });
-    res.json(db.addKeyword(String(keyword).trim()));
+    const list = [...new Set(String(keyword || '').split('\n').map(k => k.trim().slice(0, 300)).filter(Boolean))];   // 여러 줄이면 한 번에 등록
+    if (!list.length) return res.status(400).json({ error: 'keyword가 필요합니다.' });
+    if (list.length > 300) return res.status(400).json({ error: '한 번에 300개까지 등록할 수 있습니다.' });
+    list.forEach(k => db.addKeyword(k));
+    res.json(db.listKeywords());
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -387,47 +404,55 @@ app.delete('/api/sov/keywords/:id', (req, res) => {
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-async function runSovChecks(apiKey) {
-  const config = db.getConfig();
-  if (!config.myDomains.length) {
-    const err = new Error('자사 도메인이 설정되지 않았습니다. SoV 탭에서 먼저 설정하세요.');
-    err.code = 'NO_CONFIG';
-    throw err;
-  }
-  const keywords = db.listKeywords();
-  if (!keywords.length) {
-    const err = new Error('등록된 키워드가 없습니다.');
-    err.code = 'NO_KEYWORDS';
-    throw err;
-  }
-  const results = [];
-  for (const k of keywords) {
-    try {
-      const r = await checkKeyword(k.keyword, config, { apiKey });
-      db.saveSovCheck({ keyword: r.keyword, engine: r.engine, cited: r.cited, domain: r.myDomain, detail: r, checked_at: r.checkedAt });
-      results.push(r);
-    } catch (e) {
-      if (e.code === 'NO_API_KEY' || e.code === 'BAD_API_KEY') throw e; // 키 문제면 전체 중단
-      results.push({ keyword: k.keyword, error: e.message });
-    }
-    await new Promise(r2 => setTimeout(r2, 400));
-  }
-  const ok = results.filter(r => !r.error);
-  return {
-    ranAt: new Date().toISOString(),
-    total: results.length,
-    sov: ok.length ? Math.round(ok.filter(r => r.cited).length / ok.length * 100) : 0,
-    compSov: ok.length ? Math.round(ok.filter(r => r.compCited).length / ok.length * 100) : 0,
-    results,
-  };
-}
+const engineKeys = (req) => Object.fromEntries(Object.entries(ENGINES).map(([k, e]) => [k, req.get(e.header) || '']));
+const monitorError = (res, e) => res.status(e.code === 'BUSY' ? 409 : ['NO_API_KEY', 'NO_CONFIG', 'NO_KEYWORDS'].includes(e.code) ? 400 : 502).json({ error: e.message, code: e.code });
 
+// 측정 시작만 하고 바로 응답한다. 진행 상황은 GET /api/monitor/status
+app.post('/api/monitor/run', (req, res) => {
+  const { engines, repeats } = req.body || {};
+  let replied = false;
+  const p = runMonitor(db, { engines: Array.isArray(engines) ? engines : [], keys: engineKeys(req), repeats });
+  p.catch(e => { console.error('[monitor]', e.message); if (!replied) { replied = true; monitorError(res, e); } });
+  setImmediate(() => { if (!replied) { replied = true; res.status(202).json(monitorStatus()); } });
+});
+app.get('/api/monitor/status', (req, res) => res.json({
+  ...monitorStatus(), mock: SOV_MOCK,
+  available: availableEngines(engineKeys(req)),
+  scheduled: availableEngines(),   // 매일 자동 측정은 서버 환경변수 키만 사용
+  supported: Object.entries(ENGINES).map(([key, e]) => ({ key, label: e.label })),
+}));
+
+// 이전 버전 호환: Perplexity만 측정하고 끝날 때까지 기다린다
 app.post('/api/sov/run', async (req, res) => {
-  try { res.json(await runSovChecks(req.get('x-perplexity-key'))); }
-  catch (e) {
-    console.error('[sov/run]', e.message);
-    res.status(['NO_API_KEY', 'NO_CONFIG', 'NO_KEYWORDS'].includes(e.code) ? 400 : 502).json({ error: e.message, code: e.code });
-  }
+  try {
+    const r = await runMonitor(db, { engines: ['perplexity'], keys: engineKeys(req) });
+    const ok = r.results, rate = (f) => (ok.length ? Math.round(ok.filter(f).length / ok.length * 100) : 0);
+    if (!ok.length) return res.status(502).json({ error: r.errors[0] ? r.errors[0].error : '측정 결과가 없습니다.' });
+    res.json({ ranAt: r.finishedAt, total: r.total, sov: rate(x => x.cited), compSov: rate(x => x.detail.compCited), results: ok, errors: r.errors });
+  } catch (e) { monitorError(res, e); }
+});
+
+// ── 4대 지표 ───────────────────────────────────────────────────
+const daysParam = (v) => Math.min(Math.max(parseInt(v, 10) || 28, 1), 730);
+const obsLabel = (k) => (M.MANUAL_ENGINES.find(e => e.key === k) || {}).label || k;
+function metricsFor(days) {
+  const m = MX.buildMetrics(db.listObservations({ days, mock: SOV_MOCK }), db.getConfig(), { engineLabel: obsLabel });
+  return { days, mock: SOV_MOCK, ...m };
+}
+app.get('/api/metrics', (req, res) => {
+  try { res.json(metricsFor(daysParam(req.query.days))); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.get('/api/observations', (req, res) => {
+  try {
+    const brands = MX.brandsOf(db.getConfig());
+    const rows = db.listObservations({ days: daysParam(req.query.days), mock: SOV_MOCK, question: String(req.query.question || ''), limit: Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 500) });
+    res.json(rows.map(o => ({ ...o, label: obsLabel(o.engine), judged: MX.judge(o, brands) })));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/observations/:id', (req, res) => {
+  try { db.deleteObservation(req.params.id); res.json({ ok: true }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.get('/api/sov/checks', (req, res) => {
@@ -566,15 +591,24 @@ app.get('/api/measure/meta', (_, res) => res.json({
 
 app.post('/api/citations/manual', (req, res) => {
   try {
-    const { keyword, engine, cited, compCited, citedUrl, note, checkedAt } = req.body || {};
+    const { keyword, engine, cited, compCited, citedUrl, note, checkedAt, answer, generated, mentioned } = req.body || {};
     if (!keyword || !String(keyword).trim()) return res.status(400).json({ error: '질문(키워드)이 필요합니다.' });
     if (!M.MANUAL_ENGINES.some(e => e.key === engine)) return res.status(400).json({ error: '엔진 값이 올바르지 않습니다.' });
     const kw = String(keyword).trim();
     try { db.addKeyword(kw); } catch (_) {}
+    const at = checkedAt ? new Date(checkedAt).toISOString() : new Date().toISOString();
+    const noAnswer = generated === false;   // AI 답변이 뜨지 않은 검색도 남겨야 '전체 검색 기준' 분모가 맞는다
+    db.saveObservation({
+      question: kw, engine, channel: 'manual', status: noAnswer ? 'no_answer' : 'answered', observedAt: at,
+      answer: noAnswer ? '' : String(answer || '').slice(0, 50000),
+      citations: !noAnswer && citedUrl ? [{ url: String(citedUrl).slice(0, 500), title: '' }] : [],
+      flags: noAnswer ? {} : { cited: !!cited, ...(typeof mentioned === 'boolean' ? { mentioned } : {}) }, note: String(note || '').slice(0, 500),
+    });
+    if (noAnswer) return res.json({ ok: true });   // 답변이 없으면 인용률(답변 기준) 기록에는 넣지 않는다
     db.saveSovCheck({
       keyword: kw, engine: 'manual:' + engine, cited: !!cited, domain: '',
       detail: { source: 'manual', compCited: !!compCited, myUrls: citedUrl ? [String(citedUrl).slice(0, 500)] : [], note: String(note || '').slice(0, 500) },
-      checked_at: checkedAt ? new Date(checkedAt).toISOString() : new Date().toISOString(),
+      checked_at: at,
     });
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -614,6 +648,7 @@ function measureBundle() {
     format: 'geo-measure-bundle', version: 1, exportedAt: new Date().toISOString(),
     myDomains: config.myDomains || [],
     staleDays: M.STALE_DAYS,
+    metrics: metricsFor(28),
     engines: M.citationStats(latest).byEngine,
     citations: latest.map(c => ({ keyword: c.keyword, engine: c.engine, label: M.engineLabel(c.engine), cited: c.cited, compCited: !!(c.detail && c.detail.compCited), urls: (c.detail && c.detail.myUrls) || [], checkedAt: c.checkedAt })),
     citationDays: Object.values(nonLlmo.reduce((m, c) => { const d = String(c.checkedAt).slice(0, 10); const e = m[d] || (m[d] = { day: d, n: 0, cited: 0 }); e.n++; if (c.cited) e.cited++; return m; }, {})).sort((a, b) => a.day.localeCompare(b.day)),
@@ -663,19 +698,18 @@ if ((process.env.GEO_RECRAWL_HOUR || '6') !== 'off') {
   }, 10 * 60 * 1000);
 }
 
-// SoV 주기 측정: 추적 재분석과 동일 시각, 서버 환경변수 키가 있을 때만
+// 주기 측정: 추적 재분석과 동일 시각, 서버 환경변수 키가 있는 엔진만. 하루 한 번만 (재시작해도 중복 과금 없음)
 const SOV_HOUR = process.env.GEO_SOV_HOUR ?? process.env.GEO_RECRAWL_HOUR ?? '6';
 if (SOV_HOUR !== 'off') {
-  let lastSovDay = '';
   setInterval(async () => {
-    const now = new Date();
-    const day = now.toISOString().slice(0, 10);
-    if (now.getHours() === Number(SOV_HOUR) && lastSovDay !== day && sovAvailable() && db.listKeywords().length && db.getConfig().myDomains.length) {
-      lastSovDay = day;
-      console.log('[sov] 주기 측정 시작');
-      const r = await runSovChecks().catch(e => console.error('[sov]', e.message));
-      if (r) console.log(`[sov] 완료: SoV ${r.sov}% (경쟁사 ${r.compSov}%)`);
-    }
+    const day = MX.seoulDay(new Date());
+    if (new Date().getHours() !== Number(SOV_HOUR) || db.getConfig().lastMonitorDay === day) return;
+    if (!availableEngines().length || !db.listKeywords().length || !MX.brandsOf(db.getConfig()).some(b => b.own)) return;
+    if (monitorStatus().running) return;
+    db.setConfig({ lastMonitorDay: day });
+    console.log('[monitor] 주기 측정 시작');
+    const r = await runMonitor(db, { repeats: process.env.GEO_SOV_REPEATS || 1 }).catch(e => console.error('[monitor]', e.message));
+    if (r) console.log(`[monitor] 완료: 성공 ${r.ok} · 실패 ${r.failed}`);
   }, 10 * 60 * 1000);
 }
 
@@ -688,7 +722,7 @@ app.get('/api/health', (_, res) => res.json({
   aiModel: DEFAULT_MODEL,
   aiKeyConfigured: aiAvailable(),
   db: db.stats(),
-  sov: { available: sovAvailable(), mock: SOV_MOCK, keywords: db.listKeywords().length },
+  sov: { available: availableEngines().length > 0, engines: availableEngines(), mock: SOV_MOCK, keywords: db.listKeywords().length },
   time: new Date().toISOString(),
 }));
 
@@ -701,5 +735,5 @@ app.listen(PORT, () => {
   console.log(`✅ GEO Analyzer v3 (engine v${ENGINE_VERSION}) — http://localhost:${PORT}`);
   console.log(`   AI 정성 분석: ${aiAvailable() ? `활성 (${DEFAULT_MODEL})` : 'API 키 미설정 — UI 도구 탭 또는 ANTHROPIC_API_KEY'}`);
   console.log(`   이력 저장소: ${db.driver === 'sqlite' ? 'SQLite (data/geo.db)' : 'JSON 파일 (data/geo-history.json — Node 22.13+ 에서 SQLite 자동 사용)'}`);
-  console.log(`   실측 SoV: ${SOV_MOCK ? '모크 모드 (GEO_SOV_MOCK=1)' : sovAvailable() ? '활성 (Perplexity)' : 'Perplexity 키 미설정 — UI SoV 탭 또는 PERPLEXITY_API_KEY'}`);
+  console.log(`   실측 SoV: ${SOV_MOCK ? '모크 모드 (GEO_SOV_MOCK=1)' : availableEngines().length ? `활성 (${availableEngines().map(e => ENGINES[e].label).join(', ')})` : 'API 키 미설정 — UI SoV 탭 또는 OPENAI_API_KEY·PERPLEXITY_API_KEY'}`);
 });

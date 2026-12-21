@@ -94,6 +94,17 @@ try {
       imported_at TEXT NOT NULL,
       PRIMARY KEY (day, bot, source)
     );
+    CREATE TABLE IF NOT EXISTS observations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      question TEXT NOT NULL,
+      engine TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      status TEXT NOT NULL,
+      mock INTEGER NOT NULL DEFAULT 0,
+      data_json TEXT NOT NULL,
+      observed_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_obs_at ON observations(observed_at);
     CREATE TABLE IF NOT EXISTS config (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -111,11 +122,11 @@ try {
 const JSON_PATH = path.join(DATA_DIR, 'geo-history.json');
 function jload() {
   try { return jnorm(JSON.parse(fs.readFileSync(JSON_PATH, 'utf8'))); }
-  catch (_) { return { seq: 0, analyses: [], ai_reviews: [], tracked_urls: [], sov_keywords: [], sov_checks: [], config: {}, experiments: [], crawler_days: [] }; }
+  catch (_) { return { seq: 0, analyses: [], ai_reviews: [], tracked_urls: [], sov_keywords: [], sov_checks: [], config: {}, experiments: [], crawler_days: [], observations: [] }; }
 }
 function jnorm(d) {  // 구버전 파일 호환
   d.sov_keywords = d.sov_keywords || []; d.sov_checks = d.sov_checks || []; d.config = d.config || {};
-  d.experiments = d.experiments || []; d.crawler_days = d.crawler_days || [];
+  d.experiments = d.experiments || []; d.crawler_days = d.crawler_days || []; d.observations = d.observations || [];
   return d;
 }
 function jsave(d) { fs.writeFileSync(JSON_PATH, JSON.stringify(d)); }
@@ -275,7 +286,7 @@ function stats() {
 // Phase 4 — SoV 실측
 // ════════════════════════════════════════════════════════════════
 function getConfig() {
-  const defaults = { myDomains: [], competitorDomains: [], sovEngine: 'sonar' };
+  const defaults = { myDomains: [], competitorDomains: [], brands: [] };
   if (driver === 'sqlite') {
     const out = { ...defaults };
     sq.prepare('SELECT key, value FROM config').all().forEach(r => {
@@ -341,7 +352,8 @@ function listSovChecks({ keyword = '', limit = 2000 } = {}) {
   } else {
     rows = jload().sov_checks.filter(r => !keyword || r.keyword === keyword).slice(0, limit);
   }
-  return rows.map(r => {
+  // 이전 버전의 모크 모드가 남긴 가짜 기록은 제외
+  return rows.filter(r => !/mock/.test(r.engine)).map(r => {
     let detail = {};
     try { detail = JSON.parse(r.response_json || '{}'); } catch (_) {}
     return { id: r.id, keyword: r.keyword, engine: r.engine, cited: !!r.cited, domain: r.domain, detail, checkedAt: r.checked_at };
@@ -413,8 +425,43 @@ function listCrawlerDays({ days = 90 } = {}) {
   return rows.map(r => ({ day: r.day, bot: r.bot, grp: r.grp, hits: Number(r.hits), importedAt: r.importedAt }));
 }
 
+// ════════════════════════════════════════════════════════════════
+// AI 답변 관측 — 원문·출처·확장 검색어를 그대로 보관하고 지표는 읽을 때 계산 (lib/metrics.js)
+// status: answered(답변 생성) · no_answer(AI 답변이 뜨지 않음) · error(수집 실패)
+// ════════════════════════════════════════════════════════════════
+function saveObservation(o) {
+  const data = JSON.stringify({ model: o.model || '', answer: o.answer || '', citations: o.citations || [], sources: o.sources || [], queries: o.queries || [], flags: o.flags || {}, note: o.note || '' });
+  const at = o.observedAt || new Date().toISOString();
+  if (driver === 'sqlite') {
+    const info = sq.prepare('INSERT INTO observations (question, engine, channel, status, mock, data_json, observed_at) VALUES (?,?,?,?,?,?,?)')
+      .run(o.question, o.engine, o.channel, o.status, o.mock ? 1 : 0, data, at);
+    return { id: Number(info.lastInsertRowid) };
+  }
+  const d = jload(); const id = ++d.seq;
+  d.observations.unshift({ id, question: o.question, engine: o.engine, channel: o.channel, status: o.status, mock: o.mock ? 1 : 0, data_json: data, observed_at: at });
+  if (d.observations.length > 5000) d.observations.length = 5000;
+  jsave(d);
+  return { id };
+}
+function obsRow(r) {
+  return { id: Number(r.id), question: r.question, engine: r.engine, channel: r.channel, status: r.status, mock: !!r.mock, observedAt: r.observed_at, ...JSON.parse(r.data_json) };
+}
+/** mock: true면 모의 기록만, false면 실측만 */
+function listObservations({ days = 28, mock = false, question = '', limit = 0 } = {}) {
+  const since = new Date(Date.now() - days * 864e5).toISOString();
+  const rows = driver === 'sqlite'
+    ? sq.prepare(`SELECT * FROM observations WHERE observed_at >= ? AND mock = ? AND (? = '' OR question = ?) ORDER BY observed_at DESC, id DESC LIMIT ?`).all(since, mock ? 1 : 0, question, question, limit || -1)
+    : jload().observations.filter(r => r.observed_at >= since && !!r.mock === !!mock && (!question || r.question === question))
+        .sort((a, b) => b.observed_at.localeCompare(a.observed_at) || b.id - a.id).slice(0, limit || undefined);
+  return rows.map(obsRow);
+}
+function deleteObservation(id) {
+  if (driver === 'sqlite') { sq.prepare('DELETE FROM observations WHERE id = ?').run(id); return; }
+  const d = jload(); d.observations = d.observations.filter(x => x.id !== Number(id)); jsave(d);
+}
+
 module.exports = {
-  driver, saveAnalysis, listAnalyses, getAnalysis, deleteAnalysis, clearAnalyses,
+  driver, saveObservation, listObservations, deleteObservation, saveAnalysis, listAnalyses, getAnalysis, deleteAnalysis, clearAnalyses,
   timeseries, distinctUrls, saveAiReview, trackUrl, untrackUrl, listTracked, touchTracked, stats,
   getConfig, setConfig, addKeyword, delKeyword, listKeywords, saveSovCheck, listSovChecks,
   createExperiment, getExperiment, updateExperiment, listExperiments, deleteExperiment,

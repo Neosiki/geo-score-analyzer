@@ -68,17 +68,30 @@ npm start          # http://localhost:3000 접속
 2. **분석 이력** 탭 → **📈 URL별 점수 추이**에서 URL 선택 → 개선 전후 점수 변화 확인
 3. 계속 관찰할 기사는 **🔁 추적 URL**에 등록 → 서버가 켜져 있으면 매일 6시 자동 재분석되어 추이가 쌓입니다 ("지금 전체 재분석"으로 즉시 실행도 가능)
 
-### ④ 실측 SoV (Perplexity) — 선택
+### ④ AI 답변 측정 — 선택
 1. **SoV 실측** 탭에서 설정:
-   - **자사 도메인**: 예) `mynews.co.kr` (URL을 넣어도 도메인만 자동 추출)
-   - **경쟁사 도메인**: 선택 입력
-   - **Perplexity API 키**: https://www.perplexity.ai/settings/api 에서 발급 (브라우저에만 저장)
-2. **측정 키워드** 등록 — 독자가 AI에 물어볼 법한 질문형이 효과적입니다. ②의 "인용 예상 질문"을 그대로 쓰면 좋습니다
-3. **▶ 지금 측정** → 키워드마다 Perplexity에 질의해 인용 출처를 수집, 자사/경쟁사 도메인 매칭
-4. **SoV 현황**: 자사/경쟁사 SoV(%), 일자별 추이 차트, 키워드별 인용 여부·인용 순위·인용된 자사 URL
-5. **점수-인용 상관**: 자사 기사들을 채점해 두면, 인용된 기사 vs 미인용 기사의 평균 GEO 점수가 비교됩니다 → 점수가 실제 인용을 예측하는지 검증
+   - **우리 매체**: `이름, 별칭, 도메인` 순서로 입력. 예) `매체A, Media A, media-a.example`
+   - **경쟁 매체**: 한 줄에 한 곳. 점유율과 평균 순위는 경쟁 매체 이름이 있어야 계산됩니다
+   - **API 키**: OpenAI, Perplexity 중 가진 것만 (브라우저에만 저장)
+2. **측정 질문** 등록. 여러 줄을 붙여 넣으면 한 번에 등록되고 정의형·추천형·비교형·정보형으로 자동 구분됩니다
+3. **▶ 지금 측정** → 답변 원문, 출처, AI가 실행한 검색어를 저장하고 지표를 계산합니다
+4. 네이버·구글·Gemini는 **측정 루프** 탭의 수동 기록에 답변을 붙여 넣습니다. AI 답변이 뜨지 않았으면 "AI 답변이 뜨지 않음"으로 남겨야 전체 검색 기준 노출률이 맞습니다
 
-> **키 발급 전 체험**: `GEO_SOV_MOCK=1 npm start` 로 실행하면 가짜 인용 데이터로 전체 흐름을 미리 볼 수 있습니다 (결과에 "mock" 표시).
+| 지표 | 계산 |
+|---|---|
+| 노출률 (답변 기준) | 우리 매체를 언급한 답변 ÷ 생성된 답변 |
+| 노출률 (전체 검색 기준) | 우리 매체를 언급한 답변 ÷ (생성된 답변 + 미생성) |
+| 점유율 | 우리 언급 ÷ 등록한 모든 매체의 언급 (한 답변에서 같은 매체는 1회) |
+| 평균 순위 | 우리가 언급된 답변에서, 등록한 매체 사이의 등장 순서 평균 |
+| 인용률 | 우리 도메인이 출처인 답변 ÷ 생성된 답변 |
+
+- 수집 오류는 분모에 넣지 않습니다. 답변이 30건 미만이면 "표본 적음"으로 표시합니다
+- 언급은 이름 뒤에 조사만 붙은 경우만 셉니다. 링크 주소에만 나온 이름은 세지 않습니다
+- 별칭을 고치면 지난 답변도 새 기준으로 다시 계산됩니다
+- **비용**: 질문 수 × 엔진 수 × 반복 횟수만큼 API를 호출합니다. 엔진별 요금은 각 사 가격표를 확인하세요
+- **Gemini를 자동 수집하지 않는 이유**: Gemini API 추가 약관이 구글 검색 연동 결과의 저장·분석·모니터링을 금지합니다
+
+> **키 발급 전 체험**: `GEO_SOV_MOCK=1 npm start` 로 실행하면 모의 답변으로 전체 흐름을 볼 수 있습니다. 모의 데이터는 실측 지표에 섞이지 않습니다.
 
 ---
 
@@ -87,7 +100,8 @@ npm start          # http://localhost:3000 접속
 | 키 | 용도 | 입력 위치 | 없을 때 |
 |----|------|----------|---------|
 | Anthropic (`sk-ant-...`) | AI 정성 분석·리라이팅 | 도구 탭 또는 환경변수 `ANTHROPIC_API_KEY` | 해당 버튼만 안내 표시 |
-| Perplexity (`pplx-...`) | SoV 실측 | SoV 탭 또는 환경변수 `PERPLEXITY_API_KEY` | 측정 시 안내 표시 |
+| OpenAI (`sk-...`) | ChatGPT 답변 측정 | SoV 탭 또는 환경변수 `OPENAI_API_KEY` | 해당 엔진만 제외 |
+| Perplexity (`pplx-...`) | Perplexity 답변 측정 | SoV 탭 또는 환경변수 `PERPLEXITY_API_KEY` | 해당 엔진만 제외 |
 
 - UI에 입력한 키는 **브라우저(localStorage)에만 저장**되고 요청 시에만 서버를 경유합니다. 서버에 저장되지 않습니다
 - **매일 자동 SoV 측정·자동 재분석**은 서버가 스스로 실행하므로 환경변수 방식이 필요합니다
@@ -99,7 +113,11 @@ npm start          # http://localhost:3000 접속
 | `PORT` | 3000 | 서버 포트 |
 | `ANTHROPIC_API_KEY` | - | Claude 키 (서버 측) |
 | `CLAUDE_MODEL` | claude-fable-5 | AI 분석 모델 |
+| `OPENAI_API_KEY` | - | OpenAI 키 (서버 측) |
 | `PERPLEXITY_API_KEY` | - | Perplexity 키 (서버 측) |
+| `OPENAI_SOV_MODEL` | gpt-6.2-sol | ChatGPT 측정 모델 |
+| `PERPLEXITY_EFFORT` | fast | Perplexity 검색 강도 |
+| `GEO_SOV_REPEATS` | 1 | 자동 측정의 질문당 반복 횟수 (최대 5) |
 | `GEO_RECRAWL_HOUR` | 6 | 추적 URL 자동 재분석 시각 (`off` 비활성) |
 | `GEO_SOV_HOUR` | 6 | SoV 자동 측정 시각 (`off` 비활성) |
 | `GEO_DATA_DIR` | ./data | DB 저장 경로 |
@@ -125,7 +143,10 @@ GET  /api/history        ?limit&q                  이력 목록
 GET  /api/history/:id                              이력 스냅샷
 GET  /api/timeseries     ?url=                     점수 추이
 GET/POST/DELETE /api/track                          추적 URL · POST /api/track/run 즉시 재분석
-GET/PUT /api/sov/config                             SoV 도메인 설정
+POST /api/monitor/run · GET /api/monitor/status      AI 답변 측정 시작·진행 상황 (헤더 x-openai-key, x-perplexity-key)
+GET  /api/metrics?days=28                           노출률·점유율·평균 순위·인용률
+GET  /api/observations?question=&days=              저장된 답변 원문·출처
+GET/PUT /api/sov/config                             매체·도메인 설정
 GET/POST/DELETE /api/sov/keywords                   SoV 키워드
 POST /api/sov/run                                   SoV 측정          (헤더 x-perplexity-key)
 GET  /api/sov/summary                               SoV 요약·추이·상관
@@ -153,7 +174,7 @@ curl -X POST localhost:3000/api/analyze -H 'Content-Type: application/json' \
 → 같은 "URL"로 2회 이상 분석해야 그려집니다. HTML 직접 붙여넣기는 URL이 없어 추이 대상에서 제외됩니다.
 
 **Q. 자동 재분석·자동 SoV 측정이 안 돌아요**
-→ 서버가 해당 시각(기본 6시)에 켜져 있어야 합니다. SoV 자동 측정은 환경변수 `PERPLEXITY_API_KEY`가 필요합니다(브라우저 키는 자동 실행에 사용되지 않음).
+→ 서버가 해당 시각(기본 6시)에 켜져 있어야 합니다. SoV 자동 측정은 환경변수 `OPENAI_API_KEY` 또는 `PERPLEXITY_API_KEY`가 필요합니다(브라우저 키는 자동 실행에 사용되지 않음).
 
 **Q. v2(이전 버전)와 점수가 달라요**
 → 정상입니다. 길이 판정 버그 수정과 항목 개편(18→20개)으로 v2 점수가 과대평가되던 것이 교정됐습니다. 추이 비교는 같은 엔진(v2 표시: engineVersion 2) 내에서 하세요.

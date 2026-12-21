@@ -18,7 +18,8 @@ Node 18 이상. Node 22.13 이상이면 이력이 `data/geo.db`(내장 SQLite)�
 | 📋 배치 분석 · 🆚 경쟁사 비교 | URL 20개 일괄, 두 기사 항목별 비교 |
 | 🌐 사이트 점검 | robots.txt의 AI 크롤러 정책(학습 / AI 검색 색인 / 실시간 열람 / 검색엔진), 사이트맵·뉴스 사이트맵, llms.txt, soft 404, 서버 렌더링, 매체·기자 엔티티, 네이버·빙 설정 |
 | 🧪 측정 루프 | 개선 실험(기준선 → 수정 → 14일 뒤 재측정 보고서), 수동 인용 기록(ChatGPT·구글 AI 개요·네이버 AI 브리핑 등), LLMO 분기 점검, AI 크롤러 방문 집계, 대시보드용 내보내기 |
-| 📜 분석 이력 · 📡 SoV 실측 | 점수 추이·추적 URL 자동 재분석, Perplexity API 인용 측정 |
+| 📜 분석 이력 | 점수 추이·추적 URL 자동 재분석 |
+| 📡 SoV 실측 | ChatGPT·Perplexity 공식 API로 답변 수집, 노출률·점유율·평균 순위·인용률 |
 | 🛠 도구 | Claude API 키(AI 정성 분석·리라이팅), 북마클릿 |
 
 ## 채점 엔진 v3 (SEO 50 + GEO 50)
@@ -56,7 +57,10 @@ POST /api/ai/analyze · /api/ai/rewrite   (Claude API 키 필요)
 |---|---|---|
 | `PORT` | 3000 | |
 | `ANTHROPIC_API_KEY` · `CLAUDE_MODEL` | — | AI 정성 분석·리라이팅 (화면에서 키 입력도 가능) |
-| `PERPLEXITY_API_KEY` · `GEO_SOV_MOCK=1` | — | SoV 자동 측정 / 키 없이 체험 |
+| `OPENAI_API_KEY` · `PERPLEXITY_API_KEY` | — | AI 답변 자동 측정 (있는 키의 엔진만) |
+| `OPENAI_SOV_MODEL` · `PERPLEXITY_EFFORT` | gpt-6.2-sol · fast | 측정에 쓰는 모델·검색 강도 |
+| `GEO_SOV_REPEATS` | 1 | 매일 자동 측정의 질문당 반복 횟수(최대 5) |
+| `GEO_SOV_MOCK=1` | — | 키 없이 모의 답변으로 체험 (실측과 분리 저장) |
 | `GEO_RECRAWL_HOUR` | 6 | 추적 URL·예약 실험 자동 재측정 시각, `off`로 끔 |
 | `GEO_REMEASURE_DAYS` · `GEO_STALE_DAYS` | 14 · 14 | 재측정 간격 · 낡은 데이터 기준 |
 | `GEO_DATA_DIR` | `./data` | 저장 위치 |

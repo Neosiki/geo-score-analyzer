@@ -32,6 +32,7 @@ function engineLabel(engine) {
   const [kind, key] = String(engine).includes(':') ? String(engine).split(':') : ['api', engine];
   const list = kind === 'llmo' ? LLMO_ENGINES : MANUAL_ENGINES;
   const hit = list.find(e => e.key === key);
+  if (kind === 'api' && String(engine).includes(':')) return (hit ? hit.label : key) + ' API';
   if (kind === 'api') return 'Perplexity API' + (engine && engine !== 'sonar' ? ` (${engine})` : '');
   return (kind === 'llmo' ? 'LLMO·' : '') + (hit ? hit.label : key) + (kind === 'manual' ? ' (수동)' : '');
 }
